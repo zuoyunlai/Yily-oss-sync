@@ -1,0 +1,16 @@
+{
+    "name": "zuoyunlai/zuoyunlai-oss-sync",
+    "description": "阿里云OSS同步插件 - WordPress媒体库自动同步到阿里云OSS（原生HTTP实现，无需SDK）",
+    "type": "wordpress-plugin",
+    "license": "GPL-2.0-or-later",
+    "require": {
+        "php": ">=7.4",
+        "ext-json": "*",
+        "ext-curl": "*",
+        "ext-mbstring": "*"
+    },
+    "suggest": {
+        "aliyun/aliyun-oss-php-sdk": "如需使用官方SDK，可运行: composer require aliyun/aliyun-oss-php-sdk:^2.6"
+    },
+    "minimum-stability": "stable"
+}
