@@ -3,7 +3,7 @@
  * Plugin Name: Yily-OSS-Sync
  * Plugin URI: https://www.yily.top
  * Description: 媒体库上传/删除时自动同步到阿里云OSS，支持CDN加速、批量同步和URL修复。
- * Version: 1.2.11
+ * Version: 1.3.0
  * Author: 左运来
  * Author URI: https://www.zuoyunlai.com
  * Text Domain: zuoyunlai-oss-sync
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Plugin constants
-define('ZOSS_PLUGIN_VERSION', '1.2.11');
+define('ZOSS_PLUGIN_VERSION', '1.3.0');
 define('ZOSS_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('ZOSS_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('ZOSS_PLUGIN_BASENAME', plugin_basename(__FILE__));
@@ -70,6 +70,10 @@ final class ZuoYunLai_OSS_Sync {
         // add_filter('wp_get_attachment_metadata', [$this, 'filter_attachment_metadata'], 10, 2);
         add_filter('rest_prepare_attachment',     [$this, 'filter_rest_attachment'],   10, 2);
         // add_filter('wp_calculate_image_srcset',  [$this, 'filter_image_srcset'],       10, 1);
+
+        // Replace local upload URLs with CDN — output buffer for full-page coverage
+        // (covers featured images, content images, sidebar, widgets, etc.)
+        add_action('template_redirect',          [$this, 'start_cdn_buffer'],           1);
 
         // Admin notice for missing SDK
         add_action('admin_notices', [$this, 'check_sdk_status']);
@@ -139,6 +143,143 @@ final class ZuoYunLai_OSS_Sync {
             return new WP_Rest_Response(['running' => 0, 'done' => 0, 'failed' => 0, 'message' => '未在执行同步'], 200);
         }
         return new WP_Rest_Response($status, 200);
+    }
+
+    // ---- Cron: Actual Bulk Sync Worker ----
+    public function do_bulk_sync_cron(): void {
+        $settings = get_transient('zoss_sync_settings');
+        if (!$settings) {
+            update_option('zoss_bulk_sync_status', [
+                'running' => 0,
+                'done'    => 0,
+                'failed'  => 0,
+                'message' => '同步配置已过期，请重新点击批量同步',
+            ]);
+            return;
+        }
+
+        $handler = ZuoYunLai_OSS_Handler::get_instance($settings);
+        if (!$handler->is_ready()) {
+            update_option('zoss_bulk_sync_status', [
+                'running' => 0,
+                'done'    => 0,
+                'failed'  => 0,
+                'message' => 'OSS未就绪: ' . ($handler->get_error() ?: '配置无效'),
+            ]);
+            return;
+        }
+
+        // Count total unsynced image attachments
+        global $wpdb;
+        $total = (int) $wpdb->get_var(
+            "SELECT COUNT(*) FROM $wpdb->posts \n" .
+            "WHERE post_type = 'attachment' \n" .
+            "  AND post_mime_type LIKE 'image%' \n" .
+            "  AND ID NOT IN (\n" .
+            "    SELECT post_id FROM $wpdb->postmeta \n" .
+            "    WHERE meta_key = '_zoss_sync_status' AND meta_value = 'synced'\n" .
+            "  )"
+        );
+
+        if ($total === 0) {
+            update_option('zoss_bulk_sync_status', [
+                'running' => 0,
+                'total'   => 0,
+                'done'    => 0,
+                'failed'  => 0,
+                'message' => '✅ 所有图片均已同步，无需重复操作',
+            ]);
+            update_option('zoss_last_bulk_sync', current_time('mysql'));
+            return;
+        }
+
+        // Update status with total count
+        $status = get_option('zoss_bulk_sync_status', []);
+        $status['total'] = $total;
+        $status['message'] = "准备同步 {$total} 个文件…";
+        update_option('zoss_bulk_sync_status', $status);
+
+        // Process in batches of 5
+        $batch_size = 5;
+        $done    = (int) ($status['done'] ?? 0);
+        $failed  = (int) ($status['failed'] ?? 0);
+        $upload_dir = wp_upload_dir();
+
+        while ($done + $failed < $total) {
+            // Re-check running flag
+            if (!get_transient('zoss_bulk_sync_running')) {
+                break;
+            }
+
+            $attachments = $wpdb->get_results($wpdb->prepare(
+                "SELECT ID FROM $wpdb->posts \n" .
+                "WHERE post_type = 'attachment' \n" .
+                "  AND post_mime_type LIKE 'image%' \n" .
+                "  AND ID NOT IN (\n" .
+                "    SELECT post_id FROM $wpdb->postmeta \n" .
+                "    WHERE meta_key = '_zoss_sync_status' AND meta_value = 'synced'\n" .
+                "  ) \n" .
+                "LIMIT %d",
+                $batch_size
+            ), ARRAY_A);
+
+            if (empty($attachments)) {
+                break;
+            }
+
+            foreach ($attachments as $row) {
+                $attachment_id = (int) $row['ID'];
+                $file_path = get_attached_file($attachment_id);
+
+                if (!$file_path || !file_exists($file_path)) {
+                    $failed++;
+                    continue;
+                }
+
+                $relative_path = str_replace($upload_dir['basedir'] . '/', '', $file_path);
+                $oss_key = ltrim($settings['prefix'] . $relative_path, '/');
+
+                $result = $handler->upload_file($file_path, $oss_key);
+
+                if (is_wp_error($result)) {
+                    $failed++;
+                    update_post_meta($attachment_id, '_zoss_sync_status', 'failed');
+                    update_post_meta($attachment_id, '_zoss_sync_error', $result->get_error_message());
+                } else {
+                    $done++;
+                    update_post_meta($attachment_id, '_zoss_sync_status', 'synced');
+                    update_post_meta($attachment_id, '_zoss_oss_key', $oss_key);
+                    update_post_meta($attachment_id, '_zoss_oss_url', $handler->get_oss_url($oss_key));
+                }
+            }
+
+            // Update progress
+            update_option('zoss_bulk_sync_status', [
+                'running'  => 1,
+                'total'    => $total,
+                'done'     => $done,
+                'failed'   => $failed,
+                'started'  => $status['started'],
+                'message'  => sprintf('已同步 %d/%d（失败 %d）', $done, $total, $failed),
+            ]);
+
+            // Schedule next batch (give server a breath)
+            if ($done + $failed < $total) {
+                wp_schedule_single_event(time() + 2, 'zoss_do_bulk_sync');
+                return; // Let next cron run handle next batch
+            }
+        }
+
+        // All done
+        update_option('zoss_bulk_sync_status', [
+            'running' => 0,
+            'total'   => $total,
+            'done'    => $done,
+            'failed'  => $failed,
+            'message' => sprintf('✅ 批量同步完成！成功 %d 个，失败 %d 个', $done, $failed),
+        ]);
+        update_option('zoss_last_bulk_sync', current_time('mysql'));
+        delete_transient('zoss_bulk_sync_running');
     }
 
     public function rest_single_sync(WP_REST_Request $request): WP_Rest_Response {
@@ -536,10 +677,48 @@ final class ZuoYunLai_OSS_Sync {
         if (empty($settings['enabled'])) {
             return $url;
         }
-        $oss_url = get_post_meta($attachment_id, '_zoss_oss_url', true);
-        if ($oss_url) {
-            return $oss_url;
+        // Get metadata to detect which size is being requested
+        $meta = wp_get_attachment_metadata($attachment_id);
+        $full_cdn = '';
+
+        // Try standard meta cache first, fall back to direct SQL for full size URL
+        $full_cdn = get_post_meta($attachment_id, '_zoss_oss_url', true);
+        if (empty($full_cdn)) {
+            $full_cdn = $this->get_oss_url_direct($attachment_id);
         }
+
+        // If no CDN URL at all, bail
+        if (empty($full_cdn)) {
+            return $url;
+        }
+
+        // If this is the full size URL, return full CDN URL
+        $upload_dir = wp_upload_dir();
+        if (!empty($meta['file'])) {
+            $full_local = $upload_dir['baseurl'] . '/' . $meta['file'];
+            if ($url === $full_local) {
+                return $full_cdn;
+            }
+        }
+
+        // Check intermediate sizes — find which size matches this URL
+        if (!empty($meta['sizes'])) {
+            $base_dir = dirname($meta['file']);
+            foreach ($meta['sizes'] as $size => $size_info) {
+                if (empty($size_info['file'])) { continue; }
+                $size_url = $upload_dir['baseurl'] . '/' . $base_dir . '/' . $size_info['file'];
+                if ($url === $size_url) {
+                    // Return per-size CDN URL if stored, otherwise fall back to full CDN
+                    $size_cdn = get_post_meta($attachment_id, "_zoss_oss_url_{$size}", true);
+                    if (!empty($size_cdn)) {
+                        return $size_cdn;
+                    }
+                    // Per-size CDN not stored yet; return full CDN (will be wrong size but at least CDN)
+                    return $full_cdn;
+                }
+            }
+        }
+
         return $url;
     }
 
@@ -580,8 +759,20 @@ final class ZuoYunLai_OSS_Sync {
         return dirname($url);
     }
 
+    /**
+     * Direct SQL query for OSS meta — bypasses WordPress object cache
+     */
+    private function get_oss_url_direct(int $post_id): string {
+        global $wpdb;
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s LIMIT 1",
+            $post_id,
+            '_zoss_oss_url'
+        ));
+        return $row ? (string)$row->meta_value : '';
+    }
+
     public function filter_rest_attachment($response, $post) {
-        // 调试：记录每个 attachment 请求
         error_log(sprintf('[OSS] filter_rest_attachment called for post_id=%d, type=%s',
             $post->ID, get_post_type($post)));
         try {
@@ -589,8 +780,8 @@ final class ZuoYunLai_OSS_Sync {
             if (empty($settings['enabled'])) {
                 return $response;
             }
-            // 安全获取 OSS URL
-            $raw = get_post_meta($post->ID, '_zoss_oss_url', true);
+            // Direct SQL — bypasses meta cache that can be stale in some PHP-FPM contexts
+            $raw = $this->get_oss_url_direct($post->ID);
             if (empty($raw) || !is_string($raw)) {
                 error_log(sprintf('[OSS] no oss_url meta for post_id=%d', $post->ID));
                 return $response;
@@ -599,10 +790,10 @@ final class ZuoYunLai_OSS_Sync {
                 error_log(sprintf('[OSS] invalid oss_url for post_id=%d: %s', $post->ID, substr($raw, 0, 100)));
                 return $response;
             }
-            $response['source_url'] = $raw;
-            if (!empty($response['media_details']) && !empty($response['media_details']['sizes'])) {
+            $response->data['source_url'] = $raw;
+            if (!empty($response->data['media_details']) && !empty($response->data['media_details']['sizes'])) {
                 $base_url = $this->safe_url_dirname($raw);
-                foreach ($response['media_details']['sizes'] as $size => &$size_data) {
+                foreach ($response->data['media_details']['sizes'] as $size => &$size_data) {
                     if (empty($size_data) || !is_array($size_data)) { continue; }
                     $filename = $size_data['file'] ?? '';
                     if (is_string($filename) && strpos($filename, 'http') === 0) {
@@ -622,6 +813,44 @@ final class ZuoYunLai_OSS_Sync {
             return $response; // 不崩溃，返回原始数据
         }
     }
+
+    /**
+     * Start output buffering on frontend pages to replace all local upload URLs with CDN.
+     * Covers featured images, content images, srcset, widgets — everything the theme outputs.
+     */
+    public function start_cdn_buffer(): void {
+        $settings = $this->get_settings();
+        if (empty($settings['enabled']) || empty($settings['cdn_domain'])) {
+            return;
+        }
+        // Only on frontend requests (not REST, AJAX, admin, cron, CLI)
+        if (is_admin() || wp_doing_ajax() || wp_doing_cron() || (defined('REST_REQUEST') && REST_REQUEST)) {
+            return;
+        }
+        ob_start([$this, 'replace_cdn_urls']);
+    }
+
+    /**
+     * ob_start callback: replace all local upload URLs with CDN in the full page output.
+     */
+    public function replace_cdn_urls(string $html): string {
+        $settings = $this->get_settings();
+        if (empty($settings['enabled']) || empty($settings['cdn_domain'])) {
+            return $html;
+        }
+        $cdn_host = rtrim($settings['cdn_domain'], '/');
+        $local_host = 'www.zuoyunlai.com';
+        $cdn_host_no = parse_url($cdn_host, PHP_URL_HOST);
+
+        if ($local_host === $cdn_host_no) {
+            return $html;
+        }
+
+        // Replace both http and https variants of local upload URLs with CDN
+        $pattern = '#https?://' . preg_quote($local_host, '#') . '(/wp-content/uploads/)#i';
+        return preg_replace($pattern, $cdn_host . '$1', $html);
+    }
+
     private function get_settings(): array {
         return wp_parse_args(
             get_option('zoss_settings', []),
